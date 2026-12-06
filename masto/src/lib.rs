@@ -1,0 +1,266 @@
+use std::fmt::Display;
+use std::ops::Deref;
+
+use anyhow::{Context, bail};
+use jiff::Timestamp;
+use reqwest::Response;
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use url::Url;
+
+use crate::api_types::{Notification, PostStatus, Status};
+
+#[doc(hidden)]
+pub mod api_types;
+
+pub use api_types::Visibility;
+
+pub struct MastoClient {
+    server_url: Url,
+    client: reqwest::Client,
+}
+
+impl MastoClient {
+    pub fn new(server_url: impl AsRef<str>, token: impl AsRef<str>) -> anyhow::Result<Self> {
+        let user_agent = HeaderValue::from_str("twir-bot").unwrap();
+
+        let auth_value = format!("Bearer {}", token.as_ref());
+        let Ok(mut auth_value) = HeaderValue::from_str(&auth_value) else {
+            bail!("bad auth token");
+        };
+        auth_value.set_sensitive(true);
+
+        let headers: HeaderMap = [
+            (header::USER_AGENT, user_agent),
+            (header::AUTHORIZATION, auth_value),
+        ]
+        .into_iter()
+        .collect();
+
+        Ok(Self {
+            server_url: Url::parse(server_url.as_ref()).expect("bad server url"),
+            client: reqwest::Client::builder()
+                .default_headers(headers)
+                .build()
+                .expect("failed to construct reqwest client"),
+        })
+    }
+
+    /// Perform an HTTP GET request to the configured server_url and with our default headers.
+    ///
+    /// This will return an `Err` if the request fails or responds with a 4xx error code.
+    ///
+    /// If successful, it returns a `Response`: note you will still need to collect the response
+    /// body using `.json()`, `.bytes()`, etc.
+    async fn http_get(&self, path: &str) -> anyhow::Result<Response> {
+        let mut url = self.server_url.clone();
+        url.set_path(path);
+        self.get(url).await
+    }
+
+    /// Perform an HTTP GET and handle errors in a consistent way.
+    async fn get(&self, url: Url) -> anyhow::Result<Response> {
+        // Steps are broken apart to make it easier to `dbg!()` individual steps.
+        let request = self.client.get(url);
+        let response = request.send().await;
+        let response = response?.error_for_status()?;
+
+        Ok(response)
+    }
+
+    pub async fn verify_credentials(&self) -> anyhow::Result<()> {
+        self.http_get("/api/v1/apps/verify_credentials").await?;
+        Ok(())
+    }
+
+    /// Retrieve some notifications of mentions.
+    ///
+    /// If `newer_than` is `Some`, it will start returning notifications that
+    /// are newer than that id. This allows pagination if `newer_than` is set
+    /// to the last id sent. It can be set to an arbitrary value (e.g. 0) to
+    /// page through all notifications from the start of time.
+    ///
+    /// If set to `None`, it will return only the newest `max_count` mentions.
+    ///
+    /// Mentions will always be sorted from lowest id to highest.
+    ///
+    /// See <https://docs.joinmastodon.org/methods/notifications/#get>
+    pub async fn get_mentions(
+        &self,
+        max_count: usize,
+        newer_than: Option<u64>,
+    ) -> anyhow::Result<Vec<Mention>> {
+        let url = {
+            // FIXME: make this a helper fn
+            let path = "/api/v1/notifications";
+            let mut url = self.server_url.clone();
+            url.set_path(path);
+
+            url.query_pairs_mut()
+                .append_pair("limit", &max_count.to_string());
+            url.query_pairs_mut().append_pair("types[]", "mention");
+            if let Some(min_id) = newer_than {
+                url.query_pairs_mut()
+                    .append_pair("min_id", &min_id.to_string());
+            }
+            url
+        };
+
+        let response = self.get(url).await?.bytes().await?;
+
+        response_capture(&response, "notifications.json").await;
+
+        decode_mentions(&response)
+    }
+
+    /// Post a new status message (aka toot).
+    ///
+    /// If successful, this will return the URL of the status.
+    ///
+    /// <https://docs.joinmastodon.org/methods/statuses/#create>
+    pub async fn create_post(&self, contents: &str, visibility: Visibility) -> anyhow::Result<Url> {
+        let contents_hash = idempotency_hash(contents);
+        let status = PostStatus {
+            status: contents.into(),
+            visibility,
+        };
+
+        let mut url = self.server_url.clone();
+        url.set_path("/api/v1/statuses");
+
+        let post = self
+            .client
+            .post(url)
+            .header("Idempotency-Key", contents_hash)
+            .json(&status);
+
+        let response = post.send().await?.error_for_status()?.bytes().await?;
+        response_capture(&response, "post_response.json").await;
+
+        let status = decode_status(&response)?;
+
+        Ok(status.url)
+    }
+}
+
+/// Enable this to capture live HTTP response bodies.
+const ENABLE_RESPONSE_CAPTURE: bool = false;
+
+/// Capture HTTP response body to a file, for help with offline debugging and
+/// as a corpus for building tests.
+async fn response_capture(body: &[u8], filename: &str) {
+    if ENABLE_RESPONSE_CAPTURE {
+        tokio::fs::write(filename, body).await.unwrap();
+    }
+}
+
+/// Create a stable hash of some data, for use with the `Idempotency-Key` header.
+///
+/// This is used by the server to prevent retries from double-posting.
+fn idempotency_hash(data: impl AsRef<[u8]>) -> String {
+    use sha2::Digest as _;
+
+    let hash = sha2::Sha512_256::digest(data);
+    hex::encode(hash)
+}
+
+/// Decode http body bytes to a list of `Mention`s.
+#[doc(hidden)]
+pub fn decode_mentions(response: &[u8]) -> anyhow::Result<Vec<Mention>> {
+    let notifications: Vec<Notification> =
+        serde_json::from_slice(response).context("error deserializing notifications")?;
+
+    // We will discard notifications that can't be parsed as mentions.
+    let mut mentions: Vec<Mention> = notifications
+        .iter()
+        .rev()
+        .filter_map(|notification| {
+            Mention::try_from(notification)
+                .inspect_err(|e| eprintln!("failed to parse notification {}: {e}", notification.id))
+                .ok()
+        })
+        .collect();
+
+    // Sort by `id` ascending, just in case they weren't returned in the expected order
+    // (normally the server returns them newest-to-oldest)
+    mentions.sort_by_key(|mention| mention.id);
+
+    Ok(mentions)
+}
+
+/// Decode http body bytes to a `Status`
+#[doc(hidden)]
+pub fn decode_status(response: &[u8]) -> anyhow::Result<Status> {
+    let status: Status = serde_json::from_slice(response).context("error deserializing status")?;
+    Ok(status)
+}
+
+/// A useful way of looking at mentions.
+#[derive(Debug, Clone)]
+pub struct Mention {
+    /// A stable value used to uniquely identify this notification
+    pub id: u64,
+    /// The timestamp of the notification.
+    pub time: Timestamp,
+    /// The account name that mentioned us
+    pub account: Box<str>,
+    /// The post URL.
+    pub url: Url,
+    /// The content of the post in which we were mentioned.
+    pub content: RenderedHtml,
+}
+
+impl TryFrom<&Notification> for Mention {
+    type Error = anyhow::Error;
+
+    fn try_from(notification: &Notification) -> anyhow::Result<Self> {
+        let content = RenderedHtml::try_from(notification.status.content.as_ref())?;
+
+        Ok(Self {
+            id: notification.id.0,
+            time: notification.created_at,
+            account: notification.account.acct.clone(),
+            url: notification.status.url.clone(),
+            content,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedHtml(pub Box<str>);
+
+impl Deref for RenderedHtml {
+    type Target = Box<str>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Display for RenderedHtml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq<str> for RenderedHtml {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("failed to parse html content")]
+pub struct BadHtml;
+
+impl TryFrom<&str> for RenderedHtml {
+    type Error = BadHtml;
+
+    fn try_from(html: &str) -> Result<Self, BadHtml> {
+        let text_columns = 80;
+        let content = html.as_bytes();
+        match html2text::from_read(content, text_columns) {
+            Ok(text) => Ok(Self(text.into())),
+            Err(_) => Err(BadHtml),
+        }
+    }
+}
